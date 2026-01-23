@@ -9,11 +9,11 @@ import torch
 from einops import rearrange
 
 class KelvinletPhysics:
-    def __init__(self, x0, E=2100, v=0.45, e=0.03, mode=0):
+    def __init__(self, x0, E=2100, v=0.45, e=0.03, mode=0, k_mesh = None):
         self.x0 = x0
         self.setProperties(E, v, e)
         self.mode = mode
-        self.K_mesh = None
+        self.K_mesh = k_mesh
         
     def setProperties(self, E, v, e):
         self.E = E
@@ -22,7 +22,7 @@ class KelvinletPhysics:
     
     
     @staticmethod
-    def Kelvinlet(x,x0,f0=None,E=2100,v=0.45,e=0.05):
+    def Kelvinlet(x,x0,f0=None,E=2100,v=0.45,e=0.05, graph_dist = None):
 
         m = np.size(x,1)
         n = np.size(x0,1)
@@ -37,11 +37,17 @@ class KelvinletPhysics:
         # Initialize Kelvinlet matrix
         K = np.zeros([k*m, k*n])
 
-        xt = torch.tensor(x, dtype=torch.float32)
-        x0t = torch.tensor(x0, dtype=torch.float32)
+        xt = torch.tensor(x, dtype=torch.float32) # 3xN
+        x0t = torch.tensor(x0, dtype=torch.float32) # 3xM
 
-        rt = xt.unsqueeze(2) - x0t.unsqueeze(1)
-        ret = torch.sqrt(rt.square().sum(0) + e2)
+        rt = xt.unsqueeze(2) - x0t.unsqueeze(1) #3xNx1 - 3x1xM => 3xNxM
+        if graph_dist is None:
+            ret = torch.sqrt(rt.square().sum(0) + e2)
+        else:
+            graph_dist = torch.tensor(graph_dist, dtype=torch.float32)
+            rt = graph_dist.permute(2, 0, 1)
+            ret = torch.sqrt(graph_dist.sum(-1) + e2)
+            
         w1 = ((a-b)/ret + (a*e2)/(2*ret**3)).expand(k,k,-1,-1)
         w2 = (b/ret**3).expand(k,k,-1,-1)
         Ik = torch.eye(k,dtype=torch.float32).unsqueeze(2).unsqueeze(3).expand(-1,-1,m,n)
@@ -61,10 +67,10 @@ class KelvinletPhysics:
         return K, u, SE
     
     @staticmethod
-    def runKelvinlet(x0,xc,uc,E=2100,v=0.45,e=0.05):
+    def runKelvinlet(x0,xc,uc,E=2100,v=0.45,e=0.05, graph_dist = None):
         
         start = timer()
-        K_mesh = KelvinletPhysics.Kelvinlet(x0.transpose(),xc.transpose(),None,E,v,e)[0];
+        K_mesh = KelvinletPhysics.Kelvinlet(x0.transpose(),xc.transpose(),None,E,v,e, graph_dist = graph_dist)[0];
         end = timer()
         
         # response matrix from active centers to measurement points (which are the locations of the boundary conditions)
@@ -90,7 +96,16 @@ class KelvinletPhysics:
         end = timer()
         
         f = optstruct.x
-        return np.reshape(K_mesh @ f.ravel(),(-1,3));
+        return np.reshape(K_mesh @ f.ravel(),(-1,3))
+    
+    @staticmethod
+    def runKelvinletGamma(x0,xc,E=2100,v=0.45,e=0.05, graph_dist = None):
+        
+        start = timer()
+        K_mesh = KelvinletPhysics.Kelvinlet(x0.transpose(),xc.transpose(),None,E,v,e, graph_dist = graph_dist)[0];
+        end = timer()
+        
+        return K_mesh
     
     @staticmethod
     def constructGlobalMatrix(x0, E=2100, v=0.45, e=0.05):
@@ -102,19 +117,23 @@ class KelvinletPhysics:
         return K_mesh
     
     @staticmethod
-    def runKelvinletFromGlobal(K_mesh,globalids,uc):
+    def runKelvinletFromGlobal(K_mesh,globalids,uc, xc):
 
         m = np.size(globalids,0)
         n = np.size(uc,0)
         k = np.size(uc,1) # spatial degrees of freedom: assume either k == 2 or k == 3
         
         # set up the inverse problem
-        f0 = np.zeros_like(uc);
+        f0 = np.zeros_like(uc)
         
         start = timer()
-        indexer = np.repeat(globalids.ravel(),k) == True
-        K_mesh2 = K_mesh[:,indexer]
-        K_meas = K_mesh2[indexer, :]
+        indexer = globalids #np.repeat(globalids.ravel(),k) == True
+        # K_mesh2 = K_mesh[:,indexer]
+        # K_meas = K_mesh2[indexer, :]
+        K_meas = K_mesh[indexer, :].squeeze()
+        # print(K_meas.shape)
+        # K_meas = KelvinletPhysics.Kelvinlet(xc.transpose(),xc.transpose(),None,E=2100, v=0.45, e=0.03)[0];
+        # print(K_meas.shape)
         end = timer()
         
         def objective(f):
@@ -134,7 +153,8 @@ class KelvinletPhysics:
         f = optstruct.x
         
         # propagate to mesh
-        return np.reshape(K_mesh2 @ f.ravel(),(-1,3));
+        # return np.reshape(K_mesh2 @ f.ravel(),(-1,3));
+        return np.reshape(K_mesh @ f.ravel(),(-1,3));
     
     def precomputeResponseMatrix(self):
         self.K_mesh = self.constructGlobalMatrix(self.x0, self.E, self.v, self.e)
@@ -147,10 +167,13 @@ class KelvinletPhysics:
         with open(fpath, 'rb') as f:
             self.K_mesh = pkl.load(f)
     
-    def getSolution(self,a,b):
+    def getSolution(self,a,b, graph_dist=None):
         
         if self.mode == 0:
-            return self.runKelvinlet(self.x0,a,b,self.E,self.v,self.e)
+            return self.runKelvinlet(self.x0,a,b,self.E,self.v,self.e, graph_dist = graph_dist)
+        elif self.mode == 1:
+            self.K_mesh = self.runKelvinletGamma(self.x0, a, self.E, self.v, self.e)
+            return self.K_mesh
         else:
             if self.K_mesh is None:
                 self.precomputeResponseMatrix()

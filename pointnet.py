@@ -17,7 +17,20 @@ class Regressor(nn.Module):
         x = F.relu(self.fc2(x))
         x = self.fc3(x)
         return x
-    
+
+class PositiveRegressor(nn.Module):
+    def __init__(self):
+        super(PositiveRegressor,self).__init__()
+        self.fc1 = nn.Linear(1024 + 64, 512)
+        self.fc2 = nn.Linear(512, 256)
+        self.fc3 = nn.Linear(256, 3)
+
+    def forward(self, x):
+        x = F.relu(self.fc1(x))
+        x = F.relu(self.fc2(x))
+        x = self.fc3(x)
+        x = F.elu(x) + 1.0  
+        return x 
 
     
 class STNkd(nn.Module):
@@ -55,7 +68,7 @@ class PointNetfeat(nn.Module):
     def __init__(self, global_feat = False, feature_transform = True):
         super(PointNetfeat, self).__init__()
         #self.stn = STN3d()
-        self.conv1 = torch.nn.Conv1d(8, 64, 1)
+        self.conv1 = torch.nn.Conv1d(7, 64, 1)
         self.conv2 = torch.nn.Conv1d(64, 128, 1)
         self.conv3 = torch.nn.Conv1d(128, 1024, 1)
         self.global_feat = global_feat
@@ -98,7 +111,59 @@ def feature_transform_regularizer(trans):
     I = torch.eye(d)[None, :, :].to(device)
     loss = torch.mean(torch.norm(torch.bmm(trans, trans.transpose(2,1)) - I, dim=(1,2)))
     return loss
-        
+
+class PointNetGamma(nn.Module):
+    def __init__(self, global_feat = False, feature_transform = True):
+        super(PointNetGamma, self).__init__()
+        #self.stn = STN3d()
+        self.conv1 = torch.nn.Conv1d(4, 64, 1)
+        self.conv2 = torch.nn.Conv1d(64, 128, 1)
+        self.conv3 = torch.nn.Conv1d(128, 1024, 1)
+        self.global_feat = global_feat
+        self.feature_transform = feature_transform
+        if self.feature_transform:
+            self.fstn = STNkd(k=64)
+
+
+        self.tri_regressor = Regressor()
+        self.diag_regressor = PositiveRegressor()
+
+
+
+    def forward(self, x):
+        x=x.permute(0,2,1)
+        n_pts = x.size()[2]
+
+        x = F.relu(self.conv1(x))
+
+        if self.feature_transform:
+            trans_feat = self.fstn(x)
+            x = x.transpose(2,1)
+            x = torch.bmm(x, trans_feat)
+            x = x.transpose(2,1)
+        else:
+            trans_feat = None
+
+        pointfeat = x
+        x = F.relu(self.conv2(x))
+        x = self.conv3(x)
+        x = torch.max(x, 2, keepdim=True)[0]
+        x = x.view(-1, 1024)
+        if self.global_feat:
+            return x
+        else:
+            x = x.view(-1, 1024, 1).repeat(1, 1, n_pts)
+            feat = torch.cat([x, pointfeat], 1).transpose(1, 2)
+            tri = self.tri_regressor(feat)
+            diag  = self.diag_regressor(feat) 
+
+            diag_matrix = torch.diag_embed(diag)
+            tril_indices_row, tril_indices_col = torch.tril_indices(row=3, col=3, offset=-1)
+            diag_matrix[:, :, tril_indices_row, tril_indices_col] = tri
+            # torch.diag_embed(torch.diag(diag_matrix))
+            diag_matrix_full = diag_matrix + diag_matrix.permute(0, 1, 3, 2) - torch.diag_embed(torch.diagonal(diag_matrix, dim1=-2, dim2=-1))
+
+            return diag_matrix_full,trans_feat       
         
         
 class PointNetV2(nn.Module):
