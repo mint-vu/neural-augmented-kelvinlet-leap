@@ -1,5 +1,7 @@
 ## Data Generation
 
+The original .vtk files are available here: <a href="https://drive.google.com/drive/folders/1AR8Pf4ljsa1i3ofeaynaXOoncZOSWmKY?usp=drive_link">VTK files (Google Drive folder)</a>
+
 Running the command below generates `.pth` files from the original `.vtk` files and saves the resulting x and y tensors in "./x_files" and ".y_files" directories respectively:
 
 ```bash
